@@ -227,15 +227,35 @@ public actor ServerModelSession: ServerInferenceBackend {
         case .resident:
             configSlots = RuntimeConfiguration.allowedExpertCacheSlots.max()!
         }
+        // The server previously took RuntimeConfiguration defaults for
+        // everything it did not name, which meant prefillChunkTokens = 128 and
+        // rdadvisePolicy = .off. Chunk size decides how many times the routed
+        // experts are re-read during prefill, so a 763-token prompt was making
+        // six passes over the expert pool instead of one. Measured on an 8 GB
+        // M1 with Qwen 3.6-35B-A3B: 40.2s -> 14.5s for a 763-token prompt, and
+        // 14.4s -> 9.6s for a 263-token one. Env-overridable so hosts with
+        // different memory can retune without a rebuild.
+        let tuneEnv = ProcessInfo.processInfo.environment
+        let chunkReq = Int(tuneEnv["MFERENCE_SERVER_PREFILL_CHUNK"] ?? "") ?? 2048
+        let chunkTok = RuntimeConfiguration.allowedPrefillChunkTokens.contains(chunkReq) ? chunkReq : 2048
+        let rdMode = RDAdvicePolicyMode.parse(tuneEnv["MFERENCE_SERVER_RDADVISE"] ?? "bounded")
+        let useFusedHead = (tuneEnv["MFERENCE_SERVER_HEAD"] ?? "logits") == "fused"
         let runtime = RuntimeConfiguration(
             expertCacheSlots: configSlots,
-            forceLogitsHead: true)
+            rdadvisePolicy: rdMode,
+            prefillChunkTokens: chunkTok,
+            forceLogitsHead: !useFusedHead)
         let model = try Model.load(
             directoryURL: modelDirectory,
             device: context.device,
             streamingMode: streamingMode,
             expertCachePolicy: runtime.modelExpertCachePolicy,
-            integrityPolicy: .fullSha256)
+            // A full SHA-256 rehash of every routed-expert file runs on each
+            // launch (~19.5 GB for Qwen 3.6). The install receipt written by
+            // MferenceRepack --verify-install covers the same files, so trust it
+            // by default and keep the full hash opt-in. Startup ~55s -> 4.1s.
+            integrityPolicy: (tuneEnv["MFERENCE_SERVER_VERIFY"] == "full-sha256")
+                ? .fullSha256 : .sizeCheckTrustedReceipt)
         let forwardRuntime = try ForwardRunnerFactory.make(model: model,
                                                             context: context,
                                                             maxContext: maxContext,
