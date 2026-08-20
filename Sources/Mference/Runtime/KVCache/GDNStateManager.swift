@@ -97,4 +97,43 @@ public final class GDNStateManager {
             if let buffer { memset(buffer.contents(), 0, buffer.length) }
         }
     }
+
+    // MARK: - Checkpointing
+
+    /// Copy every linear layer recurrent state out. Fixed size (~60 MiB for
+    /// Qwen 3.6) regardless of how many tokens produced it.
+    func snapshotStates() -> (states: [Data?], convTails: [Data?]) {
+        var st: [Data?] = []
+        var tl: [Data?] = []
+        for buffer in stateBuffers {
+            st.append(buffer.map { Data(bytes: $0.contents(), count: $0.length) })
+        }
+        for buffer in convTailBuffers {
+            tl.append(buffer.map { Data(bytes: $0.contents(), count: $0.length) })
+        }
+        return (st, tl)
+    }
+
+    /// Restore a snapshot taken by snapshotStates(). Both the delta-rule state
+    /// AND the causal-conv tail must be restored - the conv tail carries the last
+    /// convKernelSize-1 pre-activation rows, and dropping it silently corrupts
+    /// the first few tokens after the resume point.
+    func restoreStates(states: [Data?], convTails: [Data?]) {
+        precondition(states.count == stateBuffers.count,
+                     "checkpoint layer count mismatch")
+        for (index, buffer) in stateBuffers.enumerated() {
+            guard let buffer, let data = states[index] else { continue }
+            precondition(data.count == buffer.length, "gdn state size mismatch")
+            data.withUnsafeBytes { raw in
+                memcpy(buffer.contents(), raw.baseAddress!, data.count)
+            }
+        }
+        for (index, buffer) in convTailBuffers.enumerated() {
+            guard let buffer, let data = convTails[index] else { continue }
+            precondition(data.count == buffer.length, "gdn conv tail size mismatch")
+            data.withUnsafeBytes { raw in
+                memcpy(buffer.contents(), raw.baseAddress!, data.count)
+            }
+        }
+    }
 }

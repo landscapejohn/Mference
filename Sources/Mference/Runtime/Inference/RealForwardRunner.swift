@@ -976,6 +976,43 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
         resetTransientState()
     }
 
+
+    // MARK: - Prefix checkpointing
+
+    /// Capture all conversation state at the current cursor so a later prompt
+    /// sharing these tokens can resume instead of re-prefilling them.
+    /// Returns nil when the state cannot be captured safely.
+    public func captureCheckpoint(tokenIDs: [Int32]) -> RuntimeCheckpoint? {
+        guard let kv, let gdnState else { return nil }
+        guard dsv4State == nil else { return nil }        // unsupported family
+        guard inklingConvStates.isEmpty else { return nil }
+        let position = kv.position
+        guard position > 0, position == tokenIDs.count else { return nil }
+        guard let rows = kv.snapshotRows(upTo: position) else { return nil }
+        let gdn = gdnState.snapshotStates()
+        return RuntimeCheckpoint(position: position,
+                                 tokenIDs: tokenIDs,
+                                 gdnStates: gdn.states,
+                                 gdnConvTails: gdn.convTails,
+                                 kvK: rows.k,
+                                 kvV: rows.v)
+    }
+
+    /// Restore a checkpoint and leave the cursor at its position, ready for a
+    /// .resume completion that prefills only the divergent suffix.
+    public func restoreCheckpoint(_ checkpoint: RuntimeCheckpoint) throws {
+        guard let kv, let gdnState else {
+            throw PrefillError.prefillCursorMismatch(
+                "checkpoint restore requires KV and GDN state")
+        }
+        reset()
+        gdnState.restoreStates(states: checkpoint.gdnStates,
+                               convTails: checkpoint.gdnConvTails)
+        kv.restoreRows(k: checkpoint.kvK, v: checkpoint.kvV,
+                       position: checkpoint.position)
+        resetTransientState()
+    }
+
     public var continuationPosition: Int {
         kv?.position ?? 0
     }
@@ -5529,3 +5566,5 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
     }
 
 }
+
+extension RealForwardRunner: CheckpointableRunner {}

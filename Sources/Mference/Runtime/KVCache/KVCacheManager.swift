@@ -317,4 +317,48 @@ public final class KVCacheManager {
             _ = posix_madvise(buffer.contents(), len, POSIX_MADV_DONTNEED)
         }
     }
+
+    // MARK: - Checkpointing
+
+    /// Copy the K/V rows of every full-attention layer up to `upTo`. Linear and
+    /// compressed layers hold no per-token rows (their state lives in
+    /// GDNStateManager / DSV4StateManager) and are skipped.
+    ///
+    /// Only valid when storage is linear for the captured layers. Qwen 3.6 has
+    /// no sliding-window layers, so nothing here can have wrapped a ring; the
+    /// guard below refuses the capture rather than silently copying wrapped rows.
+    func snapshotRows(upTo count: Int) -> (k: [Data?], v: [Data?])? {
+        guard count > 0, count <= position else { return nil }
+        var ks: [Data?] = []
+        var vs: [Data?] = []
+        for layer in 0..<config.numLayers {
+            guard kinds[layer] == .full || kinds[layer] == .swa else {
+                ks.append(nil); vs.append(nil); continue
+            }
+            if ringCapacity(layer: layer) > 0 { return nil }   // wrapped ring: refuse
+            let bytes = count * strides[layer]
+            guard bytes > 0, bytes <= kBuffers[layer].length else { return nil }
+            ks.append(Data(bytes: kBuffers[layer].contents(), count: bytes))
+            vs.append(Data(bytes: vBuffers[layer].contents(), count: bytes))
+        }
+        return (ks, vs)
+    }
+
+    /// Restore rows captured by snapshotRows() and move the cursor back to
+    /// `position`. Rows beyond it stay stale on purpose - they are overwritten by
+    /// the next prefill and never read, since attention reads [0, position].
+    func restoreRows(k: [Data?], v: [Data?], position newPosition: Int) {
+        precondition(k.count == config.numLayers, "checkpoint layer count mismatch")
+        for layer in 0..<config.numLayers {
+            guard let kd = k[layer], let vd = v[layer] else { continue }
+            precondition(kd.count <= kBuffers[layer].length, "kv snapshot too large")
+            kd.withUnsafeBytes { raw in
+                memcpy(kBuffers[layer].contents(), raw.baseAddress!, kd.count)
+            }
+            vd.withUnsafeBytes { raw in
+                memcpy(vBuffers[layer].contents(), raw.baseAddress!, vd.count)
+            }
+        }
+        position = newPosition
+    }
 }

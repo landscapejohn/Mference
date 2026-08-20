@@ -192,6 +192,49 @@ public actor ServerModelSession: ServerInferenceBackend {
     private let promptCacheDomain: ServerPromptCacheDomain
     private var promptCache = ServerPromptCache()
 
+    // Prefix checkpointing. Qwen 3.6 keeps 30 of 40 layers in a recurrent
+    // gated-DeltaNet state that cannot be rewound, so the stock prompt cache can
+    // only ever EXTEND the last conversation. A checkpoint captures that state at
+    // a shared prefix instead (fixed ~60 MiB regardless of prefix length), which
+    // is what lets independent requests reuse one long system prompt.
+    private var checkpoints: [RuntimeCheckpoint] = []
+    private var lastPromptIDs: [Int32] = []
+    /// A speculative checkpoint build costs a full extra prefill of the prefix,
+    /// so it must not fire on every miss. Only build once the SAME prefix has
+    /// been seen on two consecutive requests - that is the signal it is a stable
+    /// shared prefix rather than two prompts that merely happen to overlap.
+    private var pendingPrefix: [Int32] = []
+    private static let minCheckpointPrefix = 32
+    /// Each checkpoint costs ~60 MiB of fixed GDN state plus the full-attention
+    /// KV rows for its prefix. On an 8 GB host that competes directly with the
+    /// routed-expert cache, so the count is deliberately small and tunable.
+    private static let checkpointSlots: Int = {
+        let raw = ProcessInfo.processInfo.environment["MFERENCE_SERVER_CHECKPOINT_SLOTS"]
+        return max(0, Int(raw ?? "") ?? 3)
+    }()
+
+    /// Deepest checkpoint whose tokens lead this prompt. Deepest wins because it
+    /// skips the most prefill.
+    private func lookupCheckpoint(_ ids: [Int32]) -> RuntimeCheckpoint? {
+        checkpoints
+            .filter { $0.isPrefix(of: ids) }
+            .max(by: { $0.position < $1.position })
+    }
+
+    /// Insert most-recently-used first, replacing any entry with the same prefix,
+    /// and evict from the tail.
+    private func storeCheckpoint(_ checkpoint: RuntimeCheckpoint) {
+        guard Self.checkpointSlots > 0 else { return }
+        checkpoints.removeAll { $0.tokenIDs == checkpoint.tokenIDs }
+        checkpoints.insert(checkpoint, at: 0)
+        if checkpoints.count > Self.checkpointSlots {
+            checkpoints.removeLast(checkpoints.count - Self.checkpointSlots)
+        }
+        let mib = Double(checkpoints.reduce(0) { $0 + $1.byteCount }) / 1_048_576
+        FileHandle.standardError.write(Data(
+            "[checkpoint] slots=\(checkpoints.count)/\(Self.checkpointSlots) resident=\(String(format: "%.0f", mib)) MiB\n".utf8))
+    }
+
     public static func load(modelDirectory: URL,
                             maxContext: Int,
                             promptCacheMode: ServerPromptCacheMode = .singlePrefix) async throws -> ServerModelSession {
@@ -227,14 +270,9 @@ public actor ServerModelSession: ServerInferenceBackend {
         case .resident:
             configSlots = RuntimeConfiguration.allowedExpertCacheSlots.max()!
         }
-        // The server previously took RuntimeConfiguration defaults for
-        // everything it did not name, which meant prefillChunkTokens = 128 and
-        // rdadvisePolicy = .off. Chunk size decides how many times the routed
-        // experts are re-read during prefill, so a 763-token prompt was making
-        // six passes over the expert pool instead of one. Measured on an 8 GB
-        // M1 with Qwen 3.6-35B-A3B: 40.2s -> 14.5s for a 763-token prompt, and
-        // 14.4s -> 9.6s for a 263-token one. Env-overridable so hosts with
-        // different memory can retune without a rebuild.
+        // PATCHED: the stock server took RuntimeConfiguration's defaults, which meant
+        // prefillChunkTokens=128 and rdadvisePolicy=.off. A 263-token prompt then split
+        // into 3 chunks and re-read routed experts on each one. Env-overridable to sweep.
         let tuneEnv = ProcessInfo.processInfo.environment
         let chunkReq = Int(tuneEnv["MFERENCE_SERVER_PREFILL_CHUNK"] ?? "") ?? 2048
         let chunkTok = RuntimeConfiguration.allowedPrefillChunkTokens.contains(chunkReq) ? chunkReq : 2048
@@ -250,10 +288,6 @@ public actor ServerModelSession: ServerInferenceBackend {
             device: context.device,
             streamingMode: streamingMode,
             expertCachePolicy: runtime.modelExpertCachePolicy,
-            // A full SHA-256 rehash of every routed-expert file runs on each
-            // launch (~19.5 GB for Qwen 3.6). The install receipt written by
-            // MferenceRepack --verify-install covers the same files, so trust it
-            // by default and keep the full hash opt-in. Startup ~55s -> 4.1s.
             integrityPolicy: (tuneEnv["MFERENCE_SERVER_VERIFY"] == "full-sha256")
                 ? .fullSha256 : .sizeCheckTrustedReceipt)
         let forwardRuntime = try ForwardRunnerFactory.make(model: model,
@@ -358,8 +392,9 @@ public actor ServerModelSession: ServerInferenceBackend {
             }
         }
 
-        let effectivePromptIDs: [Int32]
-        let completionStart: RawCompletionStart
+        var effectivePromptIDs: [Int32]
+        var completionStart: RawCompletionStart
+        var checkpointServed = false
         if promptCacheMode == .singlePrefix {
             switch promptCache.match(
                 domain: promptCacheDomain,
@@ -370,6 +405,35 @@ public actor ServerModelSession: ServerInferenceBackend {
                 promptCache.invalidate()
                 effectivePromptIDs = promptIDs
                 completionStart = .reset
+                // The continuation cache missed. Try a prefix checkpoint: either
+                // one we already hold, or build one at the longest run this
+                // prompt shares with the previous request.
+                if let checkpoint = lookupCheckpoint(promptIDs) {
+                    if (try? restorePrefixCheckpoint(producer: runner,
+                                                     checkpoint: checkpoint)) == true {
+                        completionStart = .resume(cachedPromptTokens: checkpoint.position)
+                        checkpointServed = true
+                    }
+                } else {
+                    let shared = commonPrefixLength(promptIDs, lastPromptIDs)
+                    let prefix = shared >= Self.minCheckpointPrefix && shared < promptIDs.count
+                        ? Array(promptIDs.prefix(shared)) : []
+                    let repeated = !prefix.isEmpty && prefix == pendingPrefix
+                    pendingPrefix = prefix
+                    if repeated {
+                        if let built = try? await buildPrefixCheckpoint(
+                            producer: runner,
+                            prefixIDs: prefix,
+                            prefillConfig: prefillConfig,
+                            scratch: scratch), built.position == shared {
+                            storeCheckpoint(built)
+                            completionStart = .resume(cachedPromptTokens: shared)
+                            checkpointServed = true
+                        } else {
+                            runner.reset()
+                        }
+                    }
+                }
             case .hit(let effective, let cached):
                 effectivePromptIDs = effective
                 completionStart = .resume(cachedPromptTokens: cached)
@@ -379,6 +443,7 @@ public actor ServerModelSession: ServerInferenceBackend {
             effectivePromptIDs = promptIDs
             completionStart = .reset
         }
+        lastPromptIDs = promptIDs
         guard effectivePromptIDs.count < maxContext else {
             throw ServerRequestError.invalid(
                 message: "effective prompt exceeds the configured context",
@@ -505,6 +570,17 @@ public actor ServerModelSession: ServerInferenceBackend {
                 calls: calls,
                 result: result,
                 stopStringFiltered: stopMatcher.isStopped)
+        }
+        // Retain this conversation tail so a later turn of THIS conversation can
+        // resume even if other conversations ran in between. The live prompt cache
+        // holds only the most recent one; these are copies, so they survive.
+        if Self.checkpointSlots > 0,
+           result.kvPosition == result.kvBackedTokenIDs.count,
+           result.kvPosition > Self.minCheckpointPrefix,
+           let capturable = runner as? any CheckpointableRunner,
+           let tailCheckpoint = capturable.captureCheckpoint(
+                tokenIDs: result.kvBackedTokenIDs) {
+            storeCheckpoint(tailCheckpoint)
         }
         completed = true
         return ServerCompletion(
