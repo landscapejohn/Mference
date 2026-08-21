@@ -16,6 +16,13 @@ public struct RemoteStreamingRepackOptions: Sendable {
     public let baseURL: URL
     public let rangeRetryAttempts: Int
     public let retryBaseDelayNs: UInt64
+    /// Identity to stamp on the install, when the caller already knows which
+    /// source it selected. The fingerprint table is keyed by index hash, so two
+    /// repos that differ only in weight VALUES - an ablated fork of a pinned
+    /// checkpoint, say - share a hash and the lookup cannot tell them apart. It
+    /// returns whichever entry sits first in `all`, which would stamp the fork
+    /// with the original's ID. An explicit selection outranks the guess.
+    public let overrideModelID: String?
 
     public init(repoID: String,
                 revision: String,
@@ -32,7 +39,8 @@ public struct RemoteStreamingRepackOptions: Sendable {
                 downloadSession: RemoteDownloadSession = RemoteDownloadSession(),
                 baseURL: URL = URL(string: "https://huggingface.co")!,
                 rangeRetryAttempts: Int = 4,
-                retryBaseDelayNs: UInt64 = 1_000_000_000) {
+                retryBaseDelayNs: UInt64 = 1_000_000_000,
+                overrideModelID: String? = nil) {
         self.repoID = repoID
         self.revision = revision
         self.outputDir = outputDir
@@ -48,6 +56,7 @@ public struct RemoteStreamingRepackOptions: Sendable {
         self.downloadSession = downloadSession
         self.baseURL = baseURL
         self.rangeRetryAttempts = rangeRetryAttempts
+        self.overrideModelID = overrideModelID
         self.retryBaseDelayNs = retryBaseDelayNs
     }
 }
@@ -637,7 +646,8 @@ public final class RemoteStreamingRepacker {
         // Pinned sources resolve their model ID through the fingerprint
         // table; a trust-on-first-use source (no pinned index hash) takes its
         // ID from the source entry itself.
-        let modelID = plan.matchedModelID
+        let modelID = options.overrideModelID
+            ?? plan.matchedModelID
             ?? SourceFingerprint.trustOnFirstUseModelID(forRepoID: options.repoID)
             ?? "unknown/snapshot"
         let data = try GTurboJSON.encodeManifest(

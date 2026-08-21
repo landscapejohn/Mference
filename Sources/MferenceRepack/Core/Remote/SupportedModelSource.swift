@@ -42,7 +42,8 @@ public struct SupportedModelSource: Sendable, Equatable {
                 overwrite: overwrite,
                 resume: resume,
                 dryRunSpaceCheck: dryRunSpaceCheck,
-                baseURL: baseURL)
+                baseURL: baseURL,
+                overrideModelID: modelID)
         }
         return RemoteStreamingRepackOptions(
             repoID: repoID,
@@ -53,7 +54,8 @@ public struct SupportedModelSource: Sendable, Equatable {
             minFreeReserveBytes: reserveBytes,
             overwrite: overwrite,
             resume: resume,
-            dryRunSpaceCheck: dryRunSpaceCheck)
+            dryRunSpaceCheck: dryRunSpaceCheck,
+            overrideModelID: modelID)
     }
 
     public static let gemma4 = SupportedModelSource(
@@ -151,8 +153,26 @@ public struct SupportedModelSource: Sendable, Equatable {
     /// Default source when no `--model` selector is given.
     public static let `default` = gemma4
 
+    /// Heretic-ablated fork of `qwen36`. Its `model.safetensors.index.json` is
+    /// byte-identical to the stock checkpoint's - same shard boundaries, same
+    /// tensor names, same shapes, same 4-bit group-64 quantization with 8-bit
+    /// `mlp.gate` / `shared_expert_gate` overrides - so it repacks through the
+    /// unmodified qwen36 path and shares that index hash. Only the weight
+    /// values differ, which is why `overrideModelID` exists.
+    public static let qwen36Ablated = SupportedModelSource(
+        name: "qwen36ablated",
+        displayName: "Qwen3.6 35B-A3B Heretic-ablated 4-bit",
+        repoID: "froggeric/Qwen3.6-35B-A3B-Uncensored-Heretic-MLX-4bit",
+        revision: "32939a6cef2750f18ccf352443f22f2e4dfe3613",
+        sourceIndexSHA256:
+            "0b28df60e33753a14e816d3b31577ae2c93884c58430a4a6de6ae9ea483842ea",
+        modelID: "qwen3.6-35b-a3b-ablated-4bit",
+        approximateDownloadBytes: 19_529_025_048,
+        installedBytes: 19_546_491_213,
+        reserveBytes: 1_073_741_824)
+
     public static let all: [SupportedModelSource] = [
-        gemma4, qwen36, qwen38, deepseekV4Flash, inklingSmall, maple,
+        gemma4, qwen36, qwen38, deepseekV4Flash, inklingSmall, maple, qwen36Ablated,
     ]
 
     public static func named(_ name: String) -> SupportedModelSource? {
