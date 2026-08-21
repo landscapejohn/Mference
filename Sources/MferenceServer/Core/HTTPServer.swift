@@ -5,6 +5,34 @@ import NIOPosix
 import Synchronization
 import Mference
 
+/// Bearer-token check for the OpenAI-compatible routes. The key is supplied
+/// through the environment rather than a flag so it does not appear in `ps`
+/// output, and the comparison is constant time so a wrong key leaks nothing
+/// about how much of it was right.
+public enum ServerAuthorization {
+    public static func isAuthorized(header: String?, expected: String) -> Bool {
+        guard let header else { return false }
+        let scheme = "bearer "
+        guard header.count > scheme.count,
+              header.prefix(scheme.count).lowercased() == scheme else { return false }
+        return constantTimeEquals(String(header.dropFirst(scheme.count)), expected)
+    }
+
+    /// Compares every byte regardless of where the first mismatch is. Length
+    /// still differs observably; that is accepted, as it is for HMAC compares.
+    static func constantTimeEquals(_ provided: String, _ expected: String) -> Bool {
+        let a = Array(provided.utf8)
+        let b = Array(expected.utf8)
+        var difference: UInt8 = a.count == b.count ? 0 : 1
+        for index in 0..<max(a.count, b.count) {
+            let left = index < a.count ? a[index] : 0
+            let right = index < b.count ? b[index] : 0
+            difference |= left ^ right
+        }
+        return difference == 0
+    }
+}
+
 public actor MferenceHTTPServer {
     public static let maximumBodyBytes = 1_048_576
 
@@ -14,6 +42,7 @@ public actor MferenceHTTPServer {
     private let backend: any ServerInferenceBackend
     private let coordinator: ServerCoordinator
     private let heartbeatInterval: TimeAmount
+    private let apiKey: String?
     private let childChannels = ChildChannelRegistry()
     private var channel: Channel?
     private var shutdownTask: Task<Void, any Error>?
@@ -23,6 +52,7 @@ public actor MferenceHTTPServer {
                 backend: any ServerInferenceBackend,
                 chatDialect: ChatDialect = .gemma,
                 heartbeatInterval: TimeAmount = .seconds(5),
+                apiKey: String? = nil,
                 group: MultiThreadedEventLoopGroup = .init(numberOfThreads: 1)) {
         self.group = group
         self.modelID = modelID
@@ -30,6 +60,7 @@ public actor MferenceHTTPServer {
         self.backend = backend
         self.coordinator = ServerCoordinator(queueLimit: queueLimit)
         self.heartbeatInterval = heartbeatInterval
+        self.apiKey = apiKey
     }
 
     public func start(host: String = "127.0.0.1", port: Int) async throws -> Channel {
@@ -39,6 +70,7 @@ public actor MferenceHTTPServer {
         let coordinator = self.coordinator
         let heartbeatInterval = self.heartbeatInterval
         let childChannels = self.childChannels
+        let apiKey = self.apiKey
         let bootstrap = ServerBootstrap(group: group)
             .serverChannelOption(ChannelOptions.backlog, value: 16)
             .serverChannelOption(ChannelOptions.socketOption(.so_reuseaddr), value: 1)
@@ -54,7 +86,8 @@ public actor MferenceHTTPServer {
                         backend: backend,
                         coordinator: coordinator,
                         heartbeatInterval: heartbeatInterval,
-                        childChannels: childChannels))
+                        childChannels: childChannels,
+                        apiKey: apiKey))
                 }
             }
             .childChannelOption(ChannelOptions.socketOption(.so_reuseaddr), value: 1)
@@ -124,6 +157,7 @@ private final class ServerHTTPHandler: ChannelInboundHandler, @unchecked Sendabl
     private let coordinator: ServerCoordinator
     private let heartbeatInterval: TimeAmount
     private let childChannels: ChildChannelRegistry
+    private let apiKey: String?
     private var head: HTTPRequestHead?
     private var body = ByteBuffer()
     private var oversized = false
@@ -134,13 +168,15 @@ private final class ServerHTTPHandler: ChannelInboundHandler, @unchecked Sendabl
          backend: any ServerInferenceBackend,
          coordinator: ServerCoordinator,
          heartbeatInterval: TimeAmount,
-         childChannels: ChildChannelRegistry) {
+         childChannels: ChildChannelRegistry,
+         apiKey: String? = nil) {
         self.modelID = modelID
         self.chatDialect = chatDialect
         self.backend = backend
         self.coordinator = coordinator
         self.heartbeatInterval = heartbeatInterval
         self.childChannels = childChannels
+        self.apiKey = apiKey
     }
 
     func channelRead(context: ChannelHandlerContext, data: NIOAny) {
@@ -180,6 +216,17 @@ private final class ServerHTTPHandler: ChannelInboundHandler, @unchecked Sendabl
                        context: ChannelHandlerContext) {
         // Clients may append a query component to any route; match on the path.
         let path = String(head.uri.prefix { $0 != "?" })
+        // /health stays open so a supervisor can probe liveness without holding
+        // the key; it reveals nothing but that the process is up.
+        if let apiKey, path != "/health",
+           !ServerAuthorization.isAuthorized(
+               header: head.headers.first(name: "authorization"), expected: apiKey) {
+            writeError(context, status: .unauthorized,
+                       OpenAIErrorEnvelope(message: "invalid api key",
+                                           type: "invalid_request_error",
+                                           code: "invalid_api_key"))
+            return
+        }
         switch (head.method, path) {
         case (.GET, "/health"):
             writeJSON(context, status: .ok, object: ["status": "ok"])

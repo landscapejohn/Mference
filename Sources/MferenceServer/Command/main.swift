@@ -15,8 +15,11 @@ do {
 
 do {
     let signals = ServerTerminationSignals()
+    // Environment, not a flag: a flag value is visible in `ps` to every user.
+    let apiKey = ProcessInfo.processInfo.environment["MFERENCE_SERVER_API_KEY"]
+        .flatMap { $0.isEmpty ? nil : $0 }
     let host = try arguments.bindMode.host()
-    if arguments.bindMode == .lan {
+    if arguments.bindMode == .lan, apiKey == nil {
         let notice = "warning: --bind lan listens on every interface and "
             + "the API requires no credentials; anyone who can route to port "
             + "\(arguments.port) can use this model.\n"
@@ -32,9 +35,10 @@ do {
         modelID: modelID,
         queueLimit: arguments.queueLimit,
         backend: backend,
-        chatDialect: backend.chatDialect)
+        chatDialect: backend.chatDialect,
+        apiKey: apiKey)
     _ = try await server.start(host: host, port: arguments.port)
-    print("MferenceServer ready at http://\(host):\(arguments.port) model=\(modelID) context=\(arguments.maxContext) prompt_cache=\(arguments.promptCacheMode.rawValue)")
+    print("MferenceServer ready at http://\(host):\(arguments.port) model=\(modelID) context=\(arguments.maxContext) prompt_cache=\(arguments.promptCacheMode.rawValue) auth=\(apiKey == nil ? "none" : "api-key")")
     // Supervisors watch for the ready line through a pipe or log file, where
     // stdout is block-buffered and would otherwise hold it back indefinitely.
     fflush(stdout)
