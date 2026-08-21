@@ -17,9 +17,14 @@ public struct ServerArguments: Equatable, Sendable {
 
       --model <dir>          Required model directory.
       --port <1...65535>     Listening port (default 8080).
-      --bind <mode>          loopback or tailnet (default loopback). tailnet
-                             binds only the machine's Tailscale IPv4 address
-                             and fails when Tailscale is unavailable.
+      --bind <mode>          loopback, lan, or tailnet (default loopback).
+                             tailnet binds only the machine's Tailscale IPv4
+                             address and fails when Tailscale is unavailable.
+                             lan binds every interface (0.0.0.0), reaching any
+                             host that can route to this machine. The API has
+                             no authentication, so use lan only on a trusted
+                             network behind a firewall that does not forward
+                             this port.
       --model-id <id>        API model identifier (default derived from the
                              installed model: gemma-4-26b-a4b-it,
                              qwen3.6-35b-a3b, deepseek-v4-flash-2bit-dq,
@@ -58,7 +63,7 @@ public struct ServerArguments: Equatable, Sendable {
                 port = parsed
             case "--bind":
                 guard let parsed = ServerBindMode(rawValue: value) else {
-                    throw ServerArgumentError.invalid("--bind must be loopback or tailnet")
+                    throw ServerArgumentError.invalid("--bind must be loopback, lan, or tailnet")
                 }
                 bindMode = parsed
             case "--model-id":
@@ -99,9 +104,13 @@ public struct ServerArguments: Equatable, Sendable {
 }
 
 /// Interface the server listens on. Resolution fails rather than widening:
-/// there is no path from `.tailnet` to a wildcard or LAN address.
+/// there is no path from `.tailnet` to a wildcard or LAN address, and no mode
+/// accepts a caller-supplied address. `.lan` is the one deliberately wide
+/// mode - it is never inferred, only requested by name, and the server prints
+/// a warning at startup because the API is unauthenticated.
 public enum ServerBindMode: String, Equatable, Sendable {
     case loopback
+    case lan
     case tailnet
 
     /// Resolves the listening address. `.tailnet` asks the Tailscale CLI for
@@ -112,6 +121,7 @@ public enum ServerBindMode: String, Equatable, Sendable {
     ) throws -> String {
         switch self {
         case .loopback: "127.0.0.1"
+        case .lan: "0.0.0.0"
         case .tailnet: try Self.tailnetHost(from: tailnetAddresses())
         }
     }

@@ -16,6 +16,12 @@ do {
 do {
     let signals = ServerTerminationSignals()
     let host = try arguments.bindMode.host()
+    if arguments.bindMode == .lan {
+        let notice = "warning: --bind lan listens on every interface and "
+            + "the API requires no credentials; anyone who can route to port "
+            + "\(arguments.port) can use this model.\n"
+        FileHandle.standardError.write(Data(notice.utf8))
+    }
     let modelURL = URL(fileURLWithPath: arguments.model).standardizedFileURL
     let backend = try await ServerModelSession.load(
         modelDirectory: modelURL,

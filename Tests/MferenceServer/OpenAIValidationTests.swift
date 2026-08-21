@@ -704,7 +704,12 @@ struct ServerArgumentTests {
             "--bind", "loopback",
         ])
         #expect(loopback.bindMode == .loopback)
-        for rejected in ["public", "0.0.0.0", "lan", ""] {
+        let lan = try ServerArguments.parse([
+            "--model", "model.gturbo",
+            "--bind", "lan",
+        ])
+        #expect(lan.bindMode == .lan)
+        for rejected in ["public", "0.0.0.0", "127.0.0.1", "192.168.1.30", ""] {
             #expect(throws: ServerArgumentError.self) {
                 try ServerArguments.parse([
                     "--model", "model.gturbo",
@@ -720,6 +725,14 @@ struct ServerBindModeTests {
     @Test func loopbackIgnoresTailscaleAndBindsLoopback() throws {
         let host = try ServerBindMode.loopback.host(tailnetAddresses: { "100.101.102.103\n" })
         #expect(host == "127.0.0.1")
+    }
+
+    @Test func lanBindsEveryInterfaceWithoutConsultingTailscale() throws {
+        let host = try ServerBindMode.lan.host(tailnetAddresses: {
+            Issue.record("lan must not shell out to Tailscale")
+            return ""
+        })
+        #expect(host == "0.0.0.0")
     }
 
     @Test func tailnetBindsTheDetectedAddress() throws {
