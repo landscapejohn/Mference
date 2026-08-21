@@ -212,6 +212,31 @@ public actor ServerModelSession: ServerInferenceBackend {
         let raw = ProcessInfo.processInfo.environment["MFERENCE_SERVER_CHECKPOINT_SLOTS"]
         return max(0, Int(raw ?? "") ?? 3)
     }()
+    /// Master switch for prefix checkpointing, `MFERENCE_SERVER_CHECKPOINT`.
+    ///
+    /// Defaults to OFF. Checkpointing only pays for itself when independent
+    /// requests share a long prefix - a new chat against the same document, a
+    /// regenerate, or two conversations interleaved. A single linear
+    /// conversation is already served at 92-94% by the ordinary prompt cache,
+    /// because each turn strictly EXTENDS the last and the recurrent
+    /// gated-DeltaNet state never has to be rewound. In that pattern the
+    /// checkpoint path only ever costs: three requests of warmup before the
+    /// first hit, and a full extra prefill whenever a build fires.
+    ///
+    /// Note `MFERENCE_SERVER_CHECKPOINT_SLOTS=0` is NOT a way to disable this.
+    /// It suppresses storing and the tail capture but still lets a speculative
+    /// build fire and be thrown away, which is strictly the worst case. Slots=0
+    /// is therefore folded into this switch.
+    private static let checkpointEnabled: Bool = {
+        let raw = (ProcessInfo.processInfo.environment["MFERENCE_SERVER_CHECKPOINT"] ?? "")
+            .trimmingCharacters(in: .whitespaces).lowercased()
+        let on = ["1", "on", "true", "yes", "enable", "enabled"].contains(raw)
+        let enabled = on && checkpointSlots > 0
+        let state = enabled ? "enabled, slots=\(checkpointSlots)" : "disabled"
+        let line = "[checkpoint] \(state) (MFERENCE_SERVER_CHECKPOINT)\n"
+        FileHandle.standardError.write(Data(line.utf8))
+        return enabled
+    }()
 
     /// Deepest checkpoint whose tokens lead this prompt. Deepest wins because it
     /// skips the most prefill.
@@ -394,7 +419,6 @@ public actor ServerModelSession: ServerInferenceBackend {
 
         var effectivePromptIDs: [Int32]
         var completionStart: RawCompletionStart
-        var checkpointServed = false
         if promptCacheMode == .singlePrefix {
             switch promptCache.match(
                 domain: promptCacheDomain,
@@ -407,30 +431,31 @@ public actor ServerModelSession: ServerInferenceBackend {
                 completionStart = .reset
                 // The continuation cache missed. Try a prefix checkpoint: either
                 // one we already hold, or build one at the longest run this
-                // prompt shares with the previous request.
-                if let checkpoint = lookupCheckpoint(promptIDs) {
-                    if (try? restorePrefixCheckpoint(producer: runner,
-                                                     checkpoint: checkpoint)) == true {
-                        completionStart = .resume(cachedPromptTokens: checkpoint.position)
-                        checkpointServed = true
-                    }
-                } else {
-                    let shared = commonPrefixLength(promptIDs, lastPromptIDs)
-                    let prefix = shared >= Self.minCheckpointPrefix && shared < promptIDs.count
-                        ? Array(promptIDs.prefix(shared)) : []
-                    let repeated = !prefix.isEmpty && prefix == pendingPrefix
-                    pendingPrefix = prefix
-                    if repeated {
-                        if let built = try? await buildPrefixCheckpoint(
-                            producer: runner,
-                            prefixIDs: prefix,
-                            prefillConfig: prefillConfig,
-                            scratch: scratch), built.position == shared {
-                            storeCheckpoint(built)
-                            completionStart = .resume(cachedPromptTokens: shared)
-                            checkpointServed = true
-                        } else {
-                            runner.reset()
+                // prompt shares with the previous request. Skipped entirely when
+                // checkpointing is off, so a miss is just an ordinary prefill.
+                if Self.checkpointEnabled {
+                    if let checkpoint = lookupCheckpoint(promptIDs) {
+                        if (try? restorePrefixCheckpoint(producer: runner,
+                                                         checkpoint: checkpoint)) == true {
+                            completionStart = .resume(cachedPromptTokens: checkpoint.position)
+                        }
+                    } else {
+                        let shared = commonPrefixLength(promptIDs, lastPromptIDs)
+                        let prefix = shared >= Self.minCheckpointPrefix && shared < promptIDs.count
+                            ? Array(promptIDs.prefix(shared)) : []
+                        let repeated = !prefix.isEmpty && prefix == pendingPrefix
+                        pendingPrefix = prefix
+                        if repeated {
+                            if let built = try? await buildPrefixCheckpoint(
+                                producer: runner,
+                                prefixIDs: prefix,
+                                prefillConfig: prefillConfig,
+                                scratch: scratch), built.position == shared {
+                                storeCheckpoint(built)
+                                completionStart = .resume(cachedPromptTokens: shared)
+                            } else {
+                                runner.reset()
+                            }
                         }
                     }
                 }
@@ -574,7 +599,7 @@ public actor ServerModelSession: ServerInferenceBackend {
         // Retain this conversation tail so a later turn of THIS conversation can
         // resume even if other conversations ran in between. The live prompt cache
         // holds only the most recent one; these are copies, so they survive.
-        if Self.checkpointSlots > 0,
+        if Self.checkpointEnabled,
            result.kvPosition == result.kvBackedTokenIDs.count,
            result.kvPosition > Self.minCheckpointPrefix,
            let capturable = runner as? any CheckpointableRunner,
